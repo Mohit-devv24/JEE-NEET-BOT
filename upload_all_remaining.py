@@ -25,7 +25,7 @@ TG_CACHE_PATH = os.path.join(BASE_DIR, "telegram_file_cache.json")
 
 API_ID = 38678516
 API_HASH = "68453370d1d55ec8bb7a702e9a511de4"
-TOKEN = "8996284156:AAEl6oYSxqszHXUP-yS7FKBTYq5g3tKLLIo"
+TOKEN = os.environ.get("BOT_TOKEN", "8996284156:AAEl6oYSxqszHXUP-yS7FKBTYq5g3tKLLIo")
 CHANNEL_ID = -1004467297667
 
 tg_cache = {}

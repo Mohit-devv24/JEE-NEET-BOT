@@ -15,3 +15,7 @@ client_secret.json
 *.log
 *.session
 rclone.conf
+.pids/
+.env*
+channel_inventory.json
+unmatched_cache_report.json

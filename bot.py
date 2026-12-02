@@ -1,5 +1,8 @@
 import os
 import sys
+import fcntl
+import signal
+import atexit
 import socket
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -37,29 +40,17 @@ WELCOME_BANNER_PATH = os.path.join(BASE_DIR, "welcome_banner_640x360.jpg")
 if not os.path.exists(WELCOME_BANNER_PATH):
     WELCOME_BANNER_PATH = os.path.join(BASE_DIR, "welcome_banner.jpg")
 
-BOT_USERNAME = "materialwallahbot"
-FREE_DOWNLOADS_LIMIT = 4
-REQUIRED_REFERRALS = 3
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "")
+if not BOT_USERNAME:
+    try:
+        BOT_USERNAME = bot.get_me().username or "materialwallahbot"
+    except Exception:
+        BOT_USERNAME = "materialwallahbot"
 ADMIN_IDS = [8371163996, 5893196884]  # Owner & Admin IDs
-
-# Required Channels for Force Subscription
-REQUIRED_CHANNELS = [
-    {
-        "id": "-1004467297667",
-        "name": "Books Material",
-        "link": "https://t.me/+Aj-T8ScqftVlMTcx"
-    },
-    {
-        "id": "@jee_neet_discussion_student",
-        "name": "JEE NEET Discussion",
-        "link": "https://t.me/jee_neet_discussion_student"
-    }
-]
 
 # States
 broadcast_states = {}   # admin_chat_id -> True
 request_states = {}     # user_id -> True
-payment_states = {}     # user_id -> True
 reply_states = {}       # admin_chat_id -> target_user_id
 
 # ================= USER DATABASE ================= #
@@ -91,58 +82,134 @@ if os.path.exists(USERS_DB_PATH):
 last_db_backup_time = 0
 last_pinned_backup_id = None
 backup_lock = threading.Lock()
+users_data_lock = threading.Lock()
+
+
+def _merge_user_records(base_rec, incoming_rec):
+    """Merge two user records without losing downloads_count or newer metadata."""
+    if not isinstance(base_rec, dict):
+        return dict(incoming_rec) if isinstance(incoming_rec, dict) else {}
+    if not isinstance(incoming_rec, dict):
+        return dict(base_rec)
+
+    merged = dict(base_rec)
+    for k, v in incoming_rec.items():
+        if k not in merged or merged[k] in (None, ""):
+            merged[k] = v
+
+    merged["downloads_count"] = max(
+        int(base_rec.get("downloads_count", 0) or 0),
+        int(incoming_rec.get("downloads_count", 0) or 0),
+    )
+
+    base_joined = base_rec.get("joined_at")
+    inc_joined = incoming_rec.get("joined_at")
+    if base_joined and inc_joined:
+        merged["joined_at"] = min(base_joined, inc_joined)
+
+    # Prefer the record with the newer updated_at timestamp for profile fields
+    if (incoming_rec.get("updated_at", 0) or 0) >= (base_rec.get("updated_at", 0) or 0):
+        if incoming_rec.get("first_name"):
+            merged["first_name"] = incoming_rec["first_name"]
+        if incoming_rec.get("username"):
+            merged["username"] = incoming_rec["username"]
+        if incoming_rec.get("updated_at"):
+            merged["updated_at"] = incoming_rec["updated_at"]
+    return merged
+
+
+def _merge_cloud_users_unlocked(cloud_users):
+    """Merge cloud_users dict into in-memory users_data (caller must hold users_data_lock)."""
+    if not isinstance(cloud_users, dict):
+        return
+    for uid, udata in cloud_users.items():
+        if uid not in users_data:
+            users_data[uid] = udata
+        else:
+            users_data[uid] = _merge_user_records(users_data[uid], udata)
+
+
+def _write_local_users_unlocked():
+    """Atomically persist users_data to USERS_DB_PATH (caller must hold users_data_lock)."""
+    tmp_path = f"{USERS_DB_PATH}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(users_data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, USERS_DB_PATH)
+
+
+def _fetch_latest_cloud_db():
+    """Fetch the current pinned #DB_PERSISTENCE_MASTER from Telegram Cloud Storage."""
+    chat = bot.get_chat(CHANNEL_STORAGE_ID)
+    pinned = chat.pinned_message
+    if pinned and pinned.document and pinned.caption and '#DB_PERSISTENCE_MASTER' in pinned.caption:
+        file_info = bot.get_file(pinned.document.file_id)
+        content = bot.download_file(file_info.file_path)
+        cloud_users = json.loads(content.decode('utf-8'))
+        if isinstance(cloud_users, dict):
+            return pinned.message_id, cloud_users
+    return None, None
+
 
 def load_cloud_db():
     """Load persistent users database from Telegram Cloud Storage Channel."""
-    global users_data, last_pinned_backup_id
+    global last_pinned_backup_id
     try:
-        chat = bot.get_chat(CHANNEL_STORAGE_ID)
-        pinned = chat.pinned_message
-        if pinned and pinned.document and pinned.caption and '#DB_PERSISTENCE_MASTER' in pinned.caption:
-            last_pinned_backup_id = pinned.message_id
-            file_info = bot.get_file(pinned.document.file_id)
-            content = bot.download_file(file_info.file_path)
-            cloud_users = json.loads(content.decode('utf-8'))
-            if isinstance(cloud_users, dict):
-                # Merge cloud data with any local data
-                for uid, udata in cloud_users.items():
-                    if uid not in users_data or udata.get("downloads_count", 0) > users_data[uid].get("downloads_count", 0):
-                        users_data[uid] = udata
-                print(f"✅ Loaded {len(users_data)} users from Telegram Cloud Master DB!", flush=True)
-                with open(USERS_DB_PATH, "w", encoding="utf-8") as f:
-                    json.dump(users_data, f, indent=2, ensure_ascii=False)
+        pinned_id, cloud_users = _fetch_latest_cloud_db()
+        if cloud_users is not None:
+            with users_data_lock:
+                _merge_cloud_users_unlocked(cloud_users)
+                last_pinned_backup_id = pinned_id
+                _write_local_users_unlocked()
+            print(f"✅ Loaded {len(users_data)} users from Telegram Cloud Master DB!", flush=True)
     except Exception as e:
         print("Cloud DB load error (falling back to local):", e, flush=True)
 
+
 def backup_db_to_cloud():
-    """Backup users database to Telegram Cloud and pin it as master persistence."""
+    """Pull-merge latest Cloud DB, then upload & pin merged master without overwriting other bots."""
     global last_db_backup_time, last_pinned_backup_id
     with backup_lock:
         now = time.time()
-        # Debounce: avoid uploading more than once every 15 seconds
+        # Debounce: avoid uploading more than once every 15 seconds per instance
         if now - last_db_backup_time < 15:
             return
         last_db_backup_time = now
 
         try:
-            temp_db_path = f"/tmp/users_db_cloud_{int(now)}.json"
+            # 1. Pull & merge latest Cloud DB first so other bots' writes are never overwritten
+            latest_pinned_id = last_pinned_backup_id
+            try:
+                fetched_id, cloud_users = _fetch_latest_cloud_db()
+                if fetched_id:
+                    latest_pinned_id = fetched_id
+                if cloud_users:
+                    with users_data_lock:
+                        _merge_cloud_users_unlocked(cloud_users)
+                        _write_local_users_unlocked()
+            except Exception as fetch_err:
+                print("Pre-backup Cloud DB merge warning:", fetch_err, flush=True)
+
+            # 2. Snapshot merged users_data atomically
+            with users_data_lock:
+                snapshot = json.loads(json.dumps(users_data, ensure_ascii=False))
+
+            temp_db_path = f"/tmp/users_db_cloud_{int(now)}_{os.getpid()}.json"
             with open(temp_db_path, "w", encoding="utf-8") as f:
-                json.dump(users_data, f, indent=2, ensure_ascii=False)
+                json.dump(snapshot, f, indent=2, ensure_ascii=False)
 
             with open(temp_db_path, "rb") as f:
                 doc_msg = bot.send_document(
                     CHANNEL_STORAGE_ID,
                     f,
-                    caption=f"#DB_PERSISTENCE_MASTER | Users: {len(users_data)} | {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+                    caption=f"#DB_PERSISTENCE_MASTER | Users: {len(snapshot)} | {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
                 )
 
             if doc_msg and doc_msg.message_id:
-                old_id = last_pinned_backup_id
                 bot.pin_chat_message(CHANNEL_STORAGE_ID, doc_msg.message_id)
                 last_pinned_backup_id = doc_msg.message_id
-                if old_id and old_id != doc_msg.message_id:
+                if latest_pinned_id and latest_pinned_id != doc_msg.message_id:
                     try:
-                        bot.delete_message(CHANNEL_STORAGE_ID, old_id)
+                        bot.delete_message(CHANNEL_STORAGE_ID, latest_pinned_id)
                     except Exception:
                         pass
 
@@ -156,8 +223,8 @@ load_cloud_db()
 
 def save_users():
     try:
-        with open(USERS_DB_PATH, "w", encoding="utf-8") as f:
-            json.dump(users_data, f, indent=2, ensure_ascii=False)
+        with users_data_lock:
+            _write_local_users_unlocked()
         threading.Thread(target=backup_db_to_cloud, daemon=True).start()
     except Exception as e:
         print("Error saving users db:", e)
@@ -169,114 +236,30 @@ def notify_admins(text, markup=None):
         except Exception as e:
             print(f"Failed to alert admin {admin_id}:", e)
 
-@bot.chat_join_request_handler()
-def handle_chat_join_request(req):
-    """Record that user sent join request for bot access, without auto-approving in the channel!"""
-    try:
-        uid_str = str(req.from_user.id)
-        if uid_str not in users_data:
-            users_data[uid_str] = {
-                "first_name": req.from_user.first_name or "Student",
-                "username": req.from_user.username or "",
-                "downloads_count": 0,
-                "referrals": [],
-                "referral_count": 0,
-                "referred_by": None,
-                "is_unlimited": False,
-                "joined_at": int(time.time()),
-            }
-        users_data[uid_str]["req_sent"] = True
-        users_data[uid_str]["is_verified"] = True
-        save_users()
-    except Exception as e:
-        print("Join request recording error:", e)
-
-def is_user_subscribed(user_id):
-    # Force join removed - all users have instant direct access!
-    return True
-
-def show_force_sub_screen(chat_id, user_id, message_id=None):
-    text = (
-        "⚠️ <b>MEMBERSHIP REQUIRED TO ACCESS MATERIALS!</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        "To use <b>JEE NEET Books</b> and access 1,376+ free books, notes & test series, "
-        "complete these 2 simple steps:\n\n"
-        "1️⃣ <b>Send Join Request to Official Channel:</b>\n"
-        "   👉 Tap '1. Request to Join Channel' below and press <i>'Request to Join'</i>\n\n"
-        "2️⃣ <b>Join Discussion Group:</b>\n"
-        "   👉 Tap '2. Join Discussion Group' below & join the group\n\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        "👇 <i>After sending the request and joining, tap 'Verify My Access'!</i>"
-    )
-
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    markup.add(
-        types.InlineKeyboardButton("📢 1. Request to Join Channel", url="https://t.me/+Aj-T8ScqftVlMTcx"),
-        types.InlineKeyboardButton("💬 2. Join Discussion Group", url="https://t.me/jee_neet_discussion_student"),
-        types.InlineKeyboardButton("🔄 Verify My Access", callback_data="verify_subscription")
-    )
-
-    if message_id:
-        try:
-            bot.edit_message_text(text, chat_id, message_id, reply_markup=markup)
-            return
-        except Exception:
-            pass
-    bot.send_message(chat_id, text, reply_markup=markup)
-
-def get_or_create_user(user_id, first_name="", username="", referrer_id=None):
+def get_or_create_user(user_id, first_name="", username=""):
     uid_str = str(user_id)
-    is_new = uid_str not in users_data
+    now_ts = int(time.time())
+    with users_data_lock:
+        is_new = uid_str not in users_data
+        if is_new:
+            users_data[uid_str] = {
+                "first_name": first_name or "Student",
+                "username": username or "",
+                "downloads_count": 0,
+                "joined_at": now_ts,
+                "updated_at": now_ts,
+            }
+        else:
+            if first_name:
+                users_data[uid_str]["first_name"] = first_name
+            if username:
+                users_data[uid_str]["username"] = username
+            if first_name or username:
+                users_data[uid_str]["updated_at"] = now_ts
+        user_rec = users_data[uid_str]
+        total_users = len(users_data)
 
     if is_new:
-        users_data[uid_str] = {
-            "first_name": first_name or "Student",
-            "username": username or "",
-            "downloads_count": 0,
-            "referrals": [],
-            "referral_count": 0,
-            "referred_by": None,
-            "is_unlimited": int(user_id) in ADMIN_IDS,
-            "joined_at": int(time.time())
-        }
-
-        referrer_name = "Direct / Organic"
-        if referrer_id and str(referrer_id) != uid_str and str(referrer_id) in users_data:
-            ref_str = str(referrer_id)
-            referrer = users_data[ref_str]
-            users_data[uid_str]["referred_by"] = ref_str
-            referrer_name = f"Referred by {referrer.get('first_name', 'User')} (ID: {ref_str})"
-
-            if uid_str not in referrer.get("referrals", []):
-                referrer["referrals"].append(uid_str)
-                referrer["referral_count"] = len(referrer["referrals"])
-
-                if referrer["referral_count"] >= REQUIRED_REFERRALS:
-                    referrer["is_unlimited"] = True
-                    try:
-                        bot.send_message(
-                            int(ref_str),
-                            "🎉 <b>CONGRATULATIONS! UNLIMITED ACCESS UNLOCKED!</b> 🔓\n\n"
-                            f"Your 3rd friend just joined using your invite link!\n\n"
-                            "🌟 <b>All download limits have been removed forever.</b>\n"
-                            "You now have <b>Lifetime Unlimited Access</b> to all 1,376+ books, notes, and modules!\n\n"
-                            "Happy Studying & Best of Luck! 🚀"
-                        )
-                    except Exception as e:
-                        print("Failed to notify referrer:", e)
-                else:
-                    needed = REQUIRED_REFERRALS - referrer["referral_count"]
-                    try:
-                        bot.send_message(
-                            int(ref_str),
-                            "🎉 <b>Great News! A friend just joined!</b>\n\n"
-                            f"👤 <b>{first_name}</b> started StudyMate using your invite link.\n\n"
-                            f"📊 <b>Your Progress:</b> [ {referrer['referral_count']} / {REQUIRED_REFERRALS} Friends ]\n"
-                            f"⚡ Invite <b>{needed} more friend(s)</b> to unlock <b>Lifetime Unlimited Downloads!</b>"
-                        )
-                    except Exception as e:
-                        print("Failed to notify referrer:", e)
-
         save_users()
 
         # Real-time Admin Alert
@@ -288,42 +271,13 @@ def get_or_create_user(user_id, first_name="", username="", referrer_id=None):
             f"👤 <b>Name:</b> {first_name}\n"
             f"🏷️ <b>Username:</b> {user_handle}\n"
             f"🆔 <b>User ID:</b> <code>{user_id}</code>\n"
-            f"🔗 <b>Source:</b> {referrer_name}\n"
-            f"👥 <b>Total Bot Users:</b> <code>{len(users_data)}</code>\n"
+            f"👥 <b>Total Bot Users:</b> <code>{total_users}</code>\n"
             f"⏰ <b>Joined:</b> {now_str}\n"
             "━━━━━━━━━━━━━━━━━━━━━━━━━━"
         )
         notify_admins(admin_alert)
 
-    else:
-        if first_name:
-            users_data[uid_str]["first_name"] = first_name
-        if username:
-            users_data[uid_str]["username"] = username
-        if int(user_id) in ADMIN_IDS:
-            users_data[uid_str]["is_unlimited"] = True
-
-    return users_data[uid_str], is_new
-
-admin_student_mode = {}  # admin_id -> True/False
-
-def can_user_download(user_id):
-    uid_str = str(user_id)
-    if int(user_id) in ADMIN_IDS and not admin_student_mode.get(int(user_id), False):
-        return True, users_data.get(uid_str, {})
-    
-    user = users_data.get(uid_str)
-    if not user:
-        user, _ = get_or_create_user(user_id)
-
-    if user.get("is_unlimited", False) and not admin_student_mode.get(int(user_id), False):
-        return True, user
-    
-    downloads = user.get("downloads_count", 0)
-    if downloads < FREE_DOWNLOADS_LIMIT:
-        return True, user
-    
-    return False, user
+    return user_rec, is_new
 
 # ================= CATALOG DATA ================= #
 
@@ -374,18 +328,6 @@ def find_local_file(file_info):
                     return fp
     return None
 
-def get_invite_link(user_id):
-    return f"https://t.me/{BOT_USERNAME}?start=ref_{user_id}"
-
-def get_share_url(user_id):
-    link = get_invite_link(user_id)
-    text = (
-        "🔥 Hey! Download original IIT-JEE & NEET-UG Textbooks, Coaching Modules & PYQs "
-        "directly on Telegram for FREE! Get 4 Free Books instantly here 👇\n"
-    )
-    import urllib.parse
-    return f"https://t.me/share/url?url={urllib.parse.quote(link)}&text={urllib.parse.quote(text)}"
-
 # ================= ADMIN PANEL HANDLERS ================= #
 
 @bot.message_handler(commands=['admin'])
@@ -398,7 +340,6 @@ def handle_admin_panel(message):
 def show_admin_dashboard(chat_id, message_id=None):
     total_users = len(users_data)
     total_downloads = sum(u.get("downloads_count", 0) for u in users_data.values())
-    unlimited_users = sum(1 for u in users_data.values() if u.get("is_unlimited"))
     
     local_count = 0
     if os.path.exists(DOWNLOADS_DIR):
@@ -410,7 +351,6 @@ def show_admin_dashboard(chat_id, message_id=None):
         "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"👥 <b>Total Registered Users:</b> <code>{total_users}</code>\n"
         f"📥 <b>Total Books Downloaded:</b> <code>{total_downloads}</code>\n"
-        f"🔓 <b>VIP Unlimited Members:</b> <code>{unlimited_users}</code>\n"
         f"⚡ <b>Local Downloaded Books:</b> <code>{local_count}</code> / {len(files_db)}\n"
         f"🚀 <b>Bot Polling Status:</b> <code>Online & Active</code>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -454,26 +394,6 @@ def prompt_broadcast(chat_id):
         reply_markup=markup
     )
 
-@bot.message_handler(commands=['studentmode'])
-def handle_student_mode(message):
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    admin_id = message.from_user.id
-    current = admin_student_mode.get(admin_id, False)
-    admin_student_mode[admin_id] = not current
-    mode_str = "ON 👨‍🎓 (Student Limit 4 books active)" if admin_student_mode[admin_id] else "OFF 🛡️ (Admin Unlimited Active)"
-    bot.send_message(message.chat.id, f"🛠️ <b>Student Test Mode:</b> {mode_str}\n\nType /start to see student main menu, or /resetlimit to reset your quota to 0/4.")
-
-@bot.message_handler(commands=['resetlimit'])
-def handle_reset_limit(message):
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    uid_str = str(message.from_user.id)
-    if uid_str in users_data:
-        users_data[uid_str]["downloads_count"] = 0
-        save_users()
-    bot.send_message(message.chat.id, "🔄 <b>Your download limit has been reset to 0/4!</b>")
-
 @bot.message_handler(commands=['cancel'])
 def handle_cancel(message):
     chat_id = message.chat.id
@@ -483,9 +403,6 @@ def handle_cancel(message):
         cancelled = True
     if chat_id in request_states:
         del request_states[chat_id]
-        cancelled = True
-    if chat_id in payment_states:
-        del payment_states[chat_id]
         cancelled = True
     if chat_id in reply_states:
         del reply_states[chat_id]
@@ -532,21 +449,15 @@ def handle_start(message):
     first_name = message.from_user.first_name or "Aspirant"
     username = message.from_user.username or ""
 
-    # Parse referral or direct file parameter
-    referrer_id = None
+    # Parse direct file parameter
     direct_file_id = None
     args = message.text.split()
     if len(args) > 1:
         param = args[1]
-        if param.startswith("ref_"):
-            try:
-                referrer_id = int(param.replace("ref_", ""))
-            except ValueError:
-                referrer_id = None
-        elif param.startswith("file_"):
+        if param.startswith("file_"):
             direct_file_id = param.replace("file_", "")
 
-    user, is_new = get_or_create_user(user_id, first_name, username, referrer_id)
+    get_or_create_user(user_id, first_name, username)
 
     # If direct file requested via inline search
     if direct_file_id:
@@ -561,8 +472,6 @@ def get_main_reply_keyboard(user_id=None):
     b2 = types.KeyboardButton("🩺 NEET-UG")
     b3 = types.KeyboardButton("🌟 Mix Crunch")
     b4 = types.KeyboardButton("🔍 Search Materials")
-    b5 = types.KeyboardButton("🎁 Free Quota & Invite")
-    b6 = types.KeyboardButton("💳 Buy VIP (₹249)")
     b7 = types.KeyboardButton("📝 Request Material")
     b8 = types.KeyboardButton("👨‍💻 Student Support")
     b9 = types.KeyboardButton("📊 Bot Stats")
@@ -570,7 +479,6 @@ def get_main_reply_keyboard(user_id=None):
 
     markup.add(b1, b2)
     markup.add(b3, b4)
-    markup.add(b5, b6)
     markup.add(b7, b8)
     if user_id and int(user_id) in ADMIN_IDS:
         b_admin = types.KeyboardButton("🛠️ Admin Panel")
@@ -590,22 +498,13 @@ def show_category_menu(chat_id, cat_name):
     bot.send_message(chat_id, f"📂 <b>{cat_name} Sections:</b>\nChoose a topic below to view available materials:", reply_markup=markup, parse_mode="HTML")
 
 def show_main_menu(chat_id, user_id, first_name="Aspirant", message_id=None):
-    user, _ = get_or_create_user(user_id)
-    downloads_used = user.get("downloads_count", 0)
-    free_left = max(0, FREE_DOWNLOADS_LIMIT - downloads_used)
-    is_unlimited_active = user.get("is_unlimited") and not admin_student_mode.get(int(user_id), False)
-    if is_unlimited_active:
-        status_str = "🌟 <b>VIP Unlimited</b>"
-    elif free_left == 0:
-        status_str = "🔒 <b>0/4 Free Quota (Locked - Refer 3 Friends or VIP)</b>"
-    else:
-        status_str = f"🎁 <b>{free_left}/{FREE_DOWNLOADS_LIMIT} Free Downloads Left</b>"
+    get_or_create_user(user_id)
 
     welcome_text = (
         f"👋 <b>Welcome {first_name} to JEE NEET Books! 📚</b>\n\n"
         f"Your ultimate preparation library for <b>IIT-JEE & NEET-UG</b> examinations.\n\n"
-        f"⚡ <b>Available Library:</b> <code>{len(files_db)}</code> Premium Books & Modules\n"
-        f"📊 <b>Your Account Status:</b> {status_str}\n\n"
+        f"⚡ <b>Available Library:</b> <code>{len(files_db)}</code> Books & Modules\n"
+        f"🔓 <b>Access Status:</b> <b>100% Free & Unlimited Downloads</b>\n\n"
         f"📂 <b>Key Materials Available:</b>\n"
         f" • 🎯 <b>IIT-JEE:</b> Coaching Modules, Cengage, Physics Galaxy, Kota Notes\n"
         f" • 🩺 <b>NEET-UG:</b> PW Modules, 34-39 Yrs PYQs, NCERT Simplifiers\n"
@@ -631,64 +530,6 @@ def show_main_menu(chat_id, user_id, first_name="Aspirant", message_id=None):
 
     bot.send_message(chat_id, welcome_text, reply_markup=reply_kb, parse_mode="HTML")
 
-@bot.message_handler(commands=['invite', 'quota', 'profile'])
-def handle_invite(message):
-    show_quota_screen(message.chat.id, message.from_user.id)
-
-def show_quota_screen(chat_id, user_id, message_id=None):
-    user, _ = get_or_create_user(user_id)
-    downloads_used = user.get("downloads_count", 0)
-    referrals = user.get("referral_count", 0)
-    is_unlimited = user.get("is_unlimited", False)
-    invite_link = get_invite_link(user_id)
-    share_url = get_share_url(user_id)
-
-    if is_unlimited:
-        text = (
-            "🌟 <b>VIP UNLIMITED MEMBERSHIP ACTIVE!</b> 🔓\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "✅ <b>Status:</b> Lifetime Unlimited Access\n"
-            f"📥 <b>Books Downloaded:</b> {downloads_used}\n"
-            f"👥 <b>Friends Invited:</b> {referrals}\n\n"
-            "You have complete access to all 1,376+ books, notes, and coaching modules with zero limits!\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🔗 <b>Your Invite Link:</b>\n<code>{invite_link}</code>"
-        )
-        markup = types.InlineKeyboardMarkup(row_width=1)
-        markup.add(types.InlineKeyboardButton("📲 Share with Friends on Telegram", url=share_url))
-        markup.add(types.InlineKeyboardButton("🏠 Back to Main Menu", callback_data="main_menu"))
-    else:
-        free_left = max(0, FREE_DOWNLOADS_LIMIT - downloads_used)
-        needed = max(0, REQUIRED_REFERRALS - referrals)
-        progress_bar = "█" * referrals + "░" * needed
-
-        text = (
-            "🎁 <b>YOUR ACCOUNT & DOWNLOAD QUOTA</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📥 <b>Free Downloads Left:</b> <b>{free_left} / {FREE_DOWNLOADS_LIMIT}</b>\n"
-            f"👥 <b>Friends Invited:</b> <b>{referrals} / {REQUIRED_REFERRALS}</b>\n"
-            f"📊 <b>Unlock Progress:</b> [ {progress_bar} ]\n\n"
-            f"⚡ <b>Want Lifetime Unlimited Access?</b>\n"
-            f"Option 1: Invite <b>{needed} more friend(s)</b> (100% FREE)\n"
-            f"Option 2: Get Instant VIP Pass for only <b>₹249</b>!\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🔗 <b>Your Personal Invite Link:</b>\n"
-            f"<code>{invite_link}</code>"
-        )
-        markup = types.InlineKeyboardMarkup(row_width=1)
-        markup.add(types.InlineKeyboardButton("📲 Share with Friends on Telegram", url=share_url))
-        markup.add(types.InlineKeyboardButton("💳 Buy Instant VIP Pass (₹249)", callback_data="action:buy_vip"))
-        markup.add(types.InlineKeyboardButton("🔄 Refresh Status", callback_data="action:quota"))
-        markup.add(types.InlineKeyboardButton("🏠 Back to Main Menu", callback_data="main_menu"))
-
-    if message_id:
-        try:
-            bot.edit_message_text(text, chat_id, message_id, reply_markup=markup)
-            return
-        except Exception:
-            pass
-    bot.send_message(chat_id, text, reply_markup=markup)
-
 @bot.message_handler(commands=['request'])
 def handle_request_cmd(message):
     start_material_request(message.chat.id)
@@ -708,35 +549,6 @@ def start_material_request(chat_id):
         reply_markup=markup
     )
 
-def show_vip_purchase_screen(chat_id, user_id, message_id=None):
-    text = (
-        "💳 <b>INSTANT VIP LIFETIME UNLIMITED PASS</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        "Unlock <b>LIFETIME UNLIMITED ACCESS</b> to all 1,376+ Books, Notes, Coaching Modules & PYQs with zero referrals!\n\n"
-        "⚡ <b>One-Time Fee:</b> <b>₹249 Only</b> (Valid Forever)\n\n"
-        "📲 <b>How to Pay:</b>\n"
-        "1️⃣ Pay <b>₹249</b> via any UPI App (GPay / PhonePe / Paytm / BHIM) to:\n"
-        "   👉 <code>goyal.com@fam</code> <i>(Tap to copy)</i>\n\n"
-        "2️⃣ Take a screenshot of the successful payment.\n"
-        "3️⃣ Tap <b>'Upload Payment Screenshot'</b> below and send your screenshot here!\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        "<i>Our admin will verify and activate your VIP access in minutes!</i>\n"
-        "Need help? Contact support: @athther"
-    )
-
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    markup.add(types.InlineKeyboardButton("📤 Upload Payment Screenshot", callback_data="action:upload_screenshot"))
-    markup.add(types.InlineKeyboardButton("💬 Contact Support (@athther)", url="https://t.me/athther"))
-    markup.add(types.InlineKeyboardButton("🔙 Back to Main Menu", callback_data="main_menu"))
-
-    if message_id:
-        try:
-            bot.edit_message_text(text, chat_id, message_id, reply_markup=markup)
-            return
-        except Exception:
-            pass
-    bot.send_message(chat_id, text, reply_markup=markup)
-
 @bot.message_handler(commands=['help'])
 def handle_help(message):
     text = (
@@ -748,11 +560,10 @@ def handle_help(message):
         "   • <code>Allen Modules</code>\n"
         "   • <code>Biology NCERT</code>\n"
         "   • <code>PYQ 2024</code>\n\n"
-        "3️⃣ <b>Inline Search:</b> Type <code>@materialwallahbot physics</code> in ANY chat or group to share books instantly!\n\n"
+        f"3️⃣ <b>Inline Search:</b> Type <code>@{BOT_USERNAME} physics</code> in ANY chat or group to share books instantly!\n\n"
         "4️⃣ <b>Request Material:</b> Use /request to ask for any study material not yet in our library.\n\n"
         "5️⃣ <b>Download Policy:</b>\n"
-        "   • Every student gets <b>4 FREE demo downloads</b>.\n"
-        "   • Invite <b>3 friends</b> OR buy the <b>₹249 VIP Pass</b> for Lifetime Unlimited Access!"
+        "   • <b>100% Free & Unlimited Access</b> for all students — unlimited searches, unlimited downloads, and unlimited repeated PDF downloads!"
     )
     bot.send_message(message.chat.id, text)
 
@@ -768,7 +579,6 @@ def handle_stats(message):
             local_count += len([f for f in files if f.endswith(".pdf")])
 
     total_users = len(users_data)
-    unlimited_users = sum(1 for u in users_data.values() if u.get("is_unlimited"))
 
     text = (
         "📊 <b>JEE NEET Books Statistics</b>\n"
@@ -779,7 +589,7 @@ def handle_stats(message):
         f"🌟 <b>Mix Crunch Materials:</b> <code>{mix_count}</code>\n"
         f"⚡ <b>Ready Instant Downloads:</b> <code>{local_count}</code> Books\n"
         f"👥 <b>Total Active Students:</b> <code>{total_users}</code>\n"
-        f"🔓 <b>VIP Unlimited Members:</b> <code>{unlimited_users}</code>\n"
+        f"🔓 <b>Access Mode:</b> <code>Unlimited Free Access</code>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         "🚀 <i>Status: High-Speed Official Servers Connected</i>"
     )
@@ -792,36 +602,6 @@ def handle_callbacks(call):
     data = call.data
     user_id = call.from_user.id
     chat_id = call.message.chat.id
-
-    # Force Subscription Verification
-    if data == "verify_subscription":
-        # Check if member in discussion group
-        is_in_group = False
-        try:
-            m = bot.get_chat_member('@jee_neet_discussion_student', user_id)
-            if m.status in ['creator', 'administrator', 'member', 'restricted']:
-                is_in_group = True
-        except Exception as e:
-            print("Error checking group member:", e)
-
-        if not is_in_group:
-            bot.answer_callback_query(
-                call.id,
-                "❌ Please join the Discussion Group (@jee_neet_discussion_student) first!",
-                show_alert=True
-            )
-            return
-
-        # Mark Channel Join Request and permanent verification in bot (channel request remains pending)
-        uid_str = str(user_id)
-        if uid_str in users_data:
-            users_data[uid_str]["req_sent"] = True
-            users_data[uid_str]["is_verified"] = True
-            save_users()
-
-        bot.answer_callback_query(call.id, "🎉 Verified! Access Granted!", show_alert=False)
-        show_main_menu(chat_id, user_id, call.from_user.first_name, message_id=call.message.message_id)
-        return
 
     # Admin actions
     if data.startswith("admin:"):
@@ -847,8 +627,7 @@ def handle_callbacks(call):
             msg_lines = ["👥 <b>RECENT USERS (Last 10):</b>\n"]
             for uid, info in reversed(u_list):
                 u_h = f"@{info.get('username')}" if info.get('username') else "No username"
-                unl = "🔓 VIP" if info.get('is_unlimited') else f"🎁 {info.get('downloads_count',0)}/4 dl"
-                msg_lines.append(f"• <b>{info.get('first_name', 'User')}</b> ({u_h}) | <code>{uid}</code>\n  {unl} | Ref: {info.get('referral_count', 0)}")
+                msg_lines.append(f"• <b>{info.get('first_name', 'User')}</b> ({u_h}) | <code>{uid}</code>\n  Downloads: {info.get('downloads_count', 0)}")
             
             markup = types.InlineKeyboardMarkup()
             markup.add(types.InlineKeyboardButton("🔙 Back to Dashboard", callback_data="admin:refresh"))
@@ -856,73 +635,11 @@ def handle_callbacks(call):
         elif action == "detailed_stats":
             handle_stats(call.message)
             bot.answer_callback_query(call.id)
-        elif action.startswith("approve_vip_"):
-            target_uid = action.replace("approve_vip_", "")
-            if target_uid in users_data:
-                users_data[target_uid]["is_unlimited"] = True
-                save_users()
-                bot.answer_callback_query(call.id, f"VIP Approved for {target_uid}!")
-                bot.edit_message_caption(
-                    f"✅ <b>VIP APPROVED for User ID:</b> <code>{target_uid}</code>\nAccess has been activated!",
-                    chat_id,
-                    call.message.message_id
-                )
-                try:
-                    bot.send_message(
-                        int(target_uid),
-                        "🎉 <b>CONGRATULATIONS! YOUR ₹249 VIP PASS IS ACTIVATED!</b> 🔓\n\n"
-                        "Your payment has been successfully verified by Admin!\n"
-                        "🌟 You now have <b>Lifetime Unlimited Access</b> to all 1,376+ Books & Modules!\n\n"
-                        "Happy Studying & Best of Luck for IIT-JEE / NEET! 🚀"
-                    )
-                except Exception as e:
-                    print("Failed to notify VIP user:", e)
-        elif action.startswith("decline_vip_"):
-            target_uid = action.replace("decline_vip_", "")
-            bot.answer_callback_query(call.id, f"Payment declined for {target_uid}")
-            bot.edit_message_caption(
-                f"❌ <b>VIP Payment Declined for User ID:</b> <code>{target_uid}</code>",
-                chat_id,
-                call.message.message_id
-            )
-            try:
-                bot.send_message(
-                    int(target_uid),
-                    "⚠️ <b>VIP Verification Failed:</b> Your payment screenshot could not be verified. "
-                    "If you believe this is an error, please contact admin or try again."
-                )
-            except Exception:
-                pass
         return
 
     # User Actions
     if data == "main_menu":
         show_main_menu(chat_id, user_id, call.from_user.first_name, message_id=call.message.message_id)
-
-    elif data == "action:quota":
-        show_quota_screen(chat_id, user_id, call.message.message_id)
-        bot.answer_callback_query(call.id)
-
-    elif data == "action:buy_vip":
-        show_vip_purchase_screen(chat_id, user_id, call.message.message_id)
-        bot.answer_callback_query(call.id)
-
-    elif data == "action:upload_screenshot":
-        payment_states[chat_id] = True
-        markup = types.InlineKeyboardMarkup()
-        markup.add(types.InlineKeyboardButton("❌ Cancel", callback_data="action:cancel_payment"))
-        bot.send_message(
-            chat_id,
-            "📸 <b>Send Payment Screenshot:</b>\n\nPlease upload the screenshot of your ₹249 UPI payment now.\n\n<i>(Type /cancel to abort)</i>",
-            reply_markup=markup
-        )
-        bot.answer_callback_query(call.id)
-
-    elif data == "action:cancel_payment":
-        if chat_id in payment_states:
-            del payment_states[chat_id]
-        bot.answer_callback_query(call.id, "Cancelled.")
-        show_main_menu(chat_id, user_id, call.from_user.first_name)
 
     elif data == "action:request_material":
         start_material_request(chat_id)
@@ -1036,35 +753,7 @@ def show_file_list_page(message, file_list, title, page=0, callback_prefix=""):
     )
 
 def send_file_to_user(chat_id, user_id, file_id):
-    allowed, user = can_user_download(user_id)
-    if not allowed:
-        referrals = user.get("referral_count", 0)
-        needed = max(0, REQUIRED_REFERRALS - referrals)
-        progress_bar = "█" * referrals + "░" * needed
-        invite_link = get_invite_link(user_id)
-        share_url = get_share_url(user_id)
-
-        lock_text = (
-            "🔒 <b>FREE TRIAL LIMIT REACHED (4/4 Books Used)</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "You have enjoyed your <b>4 Free Demo Downloads</b>! 📚\n\n"
-            "To unlock <b>LIFETIME UNLIMITED ACCESS</b> to all 1,376+ Books, Notes, Coaching Modules & PYQs:\n\n"
-            f"👉 <b>Option 1:</b> Invite {REQUIRED_REFERRALS} friends (FREE)\n"
-            f"   Progress: [ {progress_bar} ] ({referrals}/{REQUIRED_REFERRALS} Friends)\n\n"
-            f"👉 <b>Option 2:</b> Get Instant VIP Pass for only <b>₹249</b>!\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🔗 <b>Your Personal Invite Link:</b>\n"
-            f"<code>{invite_link}</code>"
-        )
-
-        markup = types.InlineKeyboardMarkup(row_width=1)
-        markup.add(types.InlineKeyboardButton("📲 Share with Friends on Telegram", url=share_url))
-        markup.add(types.InlineKeyboardButton("💳 Buy Instant VIP Pass (₹249)", callback_data="action:buy_vip"))
-        markup.add(types.InlineKeyboardButton("🔄 Refresh / Check Status", callback_data="action:quota"))
-        markup.add(types.InlineKeyboardButton("🏠 Back to Main Menu", callback_data="main_menu"))
-
-        bot.send_message(chat_id, lock_text, reply_markup=markup)
-        return
+    user, _ = get_or_create_user(user_id)
 
     target = None
     for f in files_db:
@@ -1078,14 +767,8 @@ def send_file_to_user(chat_id, user_id, file_id):
     name = clean_name(target["name"])
     local_path = find_local_file(target)
 
-    is_unlimited_active = user.get("is_unlimited", False) and not admin_student_mode.get(int(user_id), False)
-    if not is_unlimited_active:
-        user["downloads_count"] = user.get("downloads_count", 0) + 1
-        save_users()
-        remaining = max(0, FREE_DOWNLOADS_LIMIT - user["downloads_count"])
-        quota_caption = f"🎁 <i>Free Quota: {remaining} free download(s) remaining.</i>"
-    else:
-        quota_caption = "🌟 <i>VIP Unlimited Member</i>"
+    user["downloads_count"] = user.get("downloads_count", 0) + 1
+    save_users()
 
     # 1. Instant delivery via Telegram Cloud Cache
     if file_id in tg_cache:
@@ -1237,41 +920,6 @@ def handle_incoming_messages(message):
         execute_broadcast(chat_id, message)
         return
 
-    # Check payment screenshot upload mode
-    if chat_id in payment_states:
-        del payment_states[chat_id]
-        bot.send_message(
-            chat_id,
-            "✅ <b>Payment screenshot received!</b>\n\n"
-            "Our admin team is verifying your payment. Your <b>Lifetime VIP Unlimited Access</b> "
-            "will be activated shortly! Thank you! 🌟"
-        )
-        now_str = datetime.datetime.now().strftime("%d %b %Y, %I:%M %p")
-        u_h = f"@{username}" if username else "No username"
-        caption = (
-            "💰 <b>NEW VIP PAYMENT SUBMITTED (₹249)!</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"👤 <b>Student:</b> {first_name} ({u_h})\n"
-            f"🆔 <b>User ID:</b> <code>{user_id}</code>\n"
-            f"⏰ <b>Time:</b> {now_str}\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "Review screenshot and choose an action:"
-        )
-        markup = types.InlineKeyboardMarkup(row_width=2)
-        markup.add(
-            types.InlineKeyboardButton("✅ Approve VIP", callback_data=f"admin:approve_vip_{user_id}"),
-            types.InlineKeyboardButton("❌ Decline", callback_data=f"admin:decline_vip_{user_id}")
-        )
-        for aid in ADMIN_IDS:
-            try:
-                if message.photo:
-                    bot.send_photo(aid, message.photo[-1].file_id, caption=caption, reply_markup=markup, parse_mode="HTML")
-                else:
-                    bot.send_message(aid, caption, reply_markup=markup, parse_mode="HTML")
-            except Exception as e:
-                print("Failed to send payment to admin:", e)
-        return
-
     # Check study material request mode
     if chat_id in request_states:
         del request_states[chat_id]
@@ -1311,12 +959,6 @@ def handle_incoming_messages(message):
         elif txt == "🔍 Search Materials":
             bot.send_message(chat_id, "🔍 <b>Direct Book Search:</b>\nSimply send any book title, author, or topic here (e.g. <code>Physics Galaxy</code>, <code>Cengage</code>, <code>Allen</code>):", parse_mode="HTML")
             return
-        elif txt == "🎁 Free Quota & Invite":
-            show_quota_screen(chat_id, user_id)
-            return
-        elif txt in ["💳 Buy VIP (₹249)", "💳 Buy VIP (₹49)"]:
-            show_vip_purchase_screen(chat_id, user_id)
-            return
         elif txt == "📝 Request Material":
             start_material_request(chat_id)
             return
@@ -1327,7 +969,7 @@ def handle_incoming_messages(message):
                 chat_id,
                 "👨‍💻 <b>STUDENT HELPDESK & SUPPORT</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                "Have any questions, issues with downloads, or need help with VIP activation?\n\n"
+                "Have any questions or issues with downloads?\n\n"
                 "You can directly chat with our founder & administrator:\n"
                 "👉 <b>Telegram:</b> @athther\n\n"
                 "<i>Click below to open direct chat!</i>",
@@ -1366,14 +1008,6 @@ def handle_incoming_messages(message):
         msg = bot.send_message(chat_id, f"🔍 Searching library for <b>{query}</b>...")
         show_file_list_page(msg, results, title=f"Search Results for '{query}'", page=0, callback_prefix=f"page:{query}")
 
-@bot.chat_join_request_handler(func=lambda req: True)
-def handle_chat_join_request(req):
-    uid_str = str(req.from_user.id)
-    if uid_str in users_data:
-        users_data[uid_str]["req_sent"] = True
-        save_users()
-
-
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -1392,13 +1026,92 @@ def start_health_server():
     except Exception as e:
         print("Health server error:", e)
 
-threading.Thread(target=start_health_server, daemon=True).start()
+
+PIDS_DIR = os.path.join(BASE_DIR, ".pids")
+_lock_fd = None
+_pid_file_path = None
+_shutting_down = False
+
+
+def acquire_process_lock():
+    """Ensure only one polling instance runs per bot token using flock + PID file."""
+    global _lock_fd, _pid_file_path
+    os.makedirs(PIDS_DIR, exist_ok=True)
+    bot_id = TOKEN.split(":")[0] if ":" in TOKEN else "default"
+    lock_path = os.path.join(PIDS_DIR, f"bot_{bot_id}.lock")
+    _pid_file_path = os.path.join(PIDS_DIR, f"bot_{bot_id}.pid")
+
+    fd = open(lock_path, "w", encoding="utf-8")
+    try:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError):
+        existing_pid = "unknown"
+        if os.path.exists(_pid_file_path):
+            try:
+                with open(_pid_file_path, "r", encoding="utf-8") as pf:
+                    existing_pid = pf.read().strip() or "unknown"
+            except Exception:
+                pass
+        print(
+            f"❌ Another instance for @{BOT_USERNAME} (bot_id={bot_id}, PID={existing_pid}) is already running. Exiting.",
+            flush=True,
+        )
+        fd.close()
+        sys.exit(1)
+
+    _lock_fd = fd
+    fd.write(str(os.getpid()))
+    fd.flush()
+    with open(_pid_file_path, "w", encoding="utf-8") as pf:
+        pf.write(str(os.getpid()))
+
+
+def release_process_lock():
+    """Release flock and remove PID file on clean exit."""
+    global _lock_fd
+    if _pid_file_path and os.path.exists(_pid_file_path):
+        try:
+            with open(_pid_file_path, "r", encoding="utf-8") as pf:
+                if pf.read().strip() == str(os.getpid()):
+                    os.remove(_pid_file_path)
+        except Exception:
+            pass
+    if _lock_fd is not None:
+        try:
+            fcntl.flock(_lock_fd.fileno(), fcntl.LOCK_UN)
+            _lock_fd.close()
+        except Exception:
+            pass
+        _lock_fd = None
+
+
+def _handle_shutdown(signum, frame):
+    global _shutting_down
+    if _shutting_down:
+        return
+    _shutting_down = True
+    print(f"\n🛑 Received signal {signum} for @{BOT_USERNAME}. Shutting down gracefully...", flush=True)
+    try:
+        bot.stop_polling()
+    except Exception:
+        pass
+    release_process_lock()
+    sys.exit(0)
+
 
 if __name__ == "__main__":
-    print("🤖 JEE NEET Books Bot is running with Force Join, Inline Mode, Requests & VIP System...")
-    while True:
+    acquire_process_lock()
+    atexit.register(release_process_lock)
+    signal.signal(signal.SIGINT, _handle_shutdown)
+    signal.signal(signal.SIGTERM, _handle_shutdown)
+
+    threading.Thread(target=start_health_server, daemon=True).start()
+    print(f"🤖 @{BOT_USERNAME} (PID {os.getpid()}) is running with Unlimited Free Access, Inline Mode & Requests...", flush=True)
+    while not _shutting_down:
         try:
-            bot.infinity_polling(timeout=20, long_polling_timeout=15, allowed_updates=['message', 'callback_query', 'inline_query', 'chat_join_request'])
+            bot.infinity_polling(timeout=20, long_polling_timeout=15, allowed_updates=['message', 'callback_query', 'inline_query'])
         except Exception as e:
-            print("Polling reconnecting after error:", e)
+            if _shutting_down:
+                break
+            print("Polling reconnecting after error:", e, flush=True)
             time.sleep(3)

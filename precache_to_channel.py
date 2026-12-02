@@ -9,7 +9,7 @@ MANIFEST_PATH = os.path.join(BASE_DIR, "files_manifest.json")
 DOWNLOADS_DIR = os.path.join(BASE_DIR, "downloaded_files")
 TG_CACHE_PATH = os.path.join(BASE_DIR, "telegram_file_cache.json")
 
-TOKEN = "8996284156:AAEl6oYSxqszHXUP-yS7FKBTYq5g3tKLLIo"
+TOKEN = os.environ.get("BOT_TOKEN", "8996284156:AAEl6oYSxqszHXUP-yS7FKBTYq5g3tKLLIo")
 CHANNEL_ID = "-1004467297667"
 
 tg_cache = {}
